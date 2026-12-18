@@ -12,7 +12,7 @@ use reqwest::{Certificate, Client, ClientBuilder, Proxy, RequestBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use rand::Rng;
 use sha2::{Sha256, Digest};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::{client::IntoClientRequest, http::HeaderValue, Message}};
 use uuid::Uuid;
 use futures_util::{stream::StreamExt, SinkExt};
 use std::fmt::Write;
@@ -240,6 +240,7 @@ impl AnisetteClient {
         }
 
         let response = http_client.post(&path)
+            .header(crate::SERVER_AUTH_HEADER, crate::server_auth_token())
             .json(&body)
             .send().await?;
         let status = response.status();
@@ -316,8 +317,14 @@ impl AnisetteClient {
             ws_base
         };
         debug!("anisette: connecting provisioning WebSocket {provision_ws_url}");
+        let mut ws_request = provision_ws_url.as_str().into_client_request()?;
+        ws_request.headers_mut().insert(
+            crate::SERVER_AUTH_HEADER,
+            HeaderValue::from_str(&crate::server_auth_token())
+                .map_err(|e| AnisetteError::Anyhow(anyhow::anyhow!("bad auth header: {e}")))?,
+        );
         let (mut connection, _) = match tokio::time::timeout(
-            std::time::Duration::from_secs(15), connect_async(provision_ws_url.as_str()),
+            std::time::Duration::from_secs(15), connect_async(ws_request),
         ).await {
             Ok(r) => r?,
             Err(_) => return Err(AnisetteError::Anyhow(anyhow::anyhow!(

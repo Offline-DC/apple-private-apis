@@ -29,6 +29,21 @@ pub mod remote_anisette_v3;
 #[cfg(target_os = "macos")]
 pub mod aos_kit;
 
+/// Auth token for the NAC server and the anisette v3 (ADI) server. Kept as raw
+/// bytes and hex-encoded at runtime, so no hex string literal ships in the binary.
+const SERVER_AUTH_BYTES: [u8; 32] = [
+    0xaf, 0xf0, 0x9c, 0x26, 0x50, 0x83, 0x09, 0x22, 0x3b, 0x11, 0x43, 0xa7, 0x8a, 0x59, 0x60, 0x0f,
+    0x20, 0xb0, 0x44, 0xd0, 0x64, 0x19, 0x49, 0xe3, 0x42, 0x88, 0x75, 0xd9, 0xc3, 0xf8, 0x72, 0xa8,
+];
+
+/// Header every NAC and v3 ADI call carries the token in (raw, no prefix).
+pub const SERVER_AUTH_HEADER: &str = "X-OpenBubbles-Auth";
+
+/// The token as lowercase hex, for [`SERVER_AUTH_HEADER`].
+pub fn server_auth_token() -> String {
+    hex::encode(SERVER_AUTH_BYTES)
+}
+
 #[allow(dead_code)]
 pub struct AnisetteHeaders;
 
