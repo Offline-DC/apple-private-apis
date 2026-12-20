@@ -258,7 +258,12 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
 fn parse_gsa_body(status: u16, body: &str) -> Result<plist::Dictionary, crate::Error> {
     if looks_like_html(body) {
         let page = html_page_summary(body);
-        log::warn!("GSA returned HTTP {status} with an HTML page instead of a plist: {page}");
+        // The full visible text goes to the log only, so a smart txt export shows what the
+        // page said; the error (and the on-screen card) carries just the status and title.
+        log::warn!(
+            "GSA returned HTTP {status} with an HTML page instead of a plist: title=\"{page}\" text=\"{}\"",
+            html_page_text(body)
+        );
         return Err(crate::Error::HtmlInsteadOfPlist { status, page });
     }
     let res: plist::Dictionary = plist::from_bytes(body.as_bytes())?;
@@ -291,6 +296,51 @@ fn html_page_summary(body: &str) -> String {
     let one_line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.is_empty() { return "(no title)".to_string(); }
     one_line.chars().take(80).collect()
+}
+
+/// The visible words of an HTML page, for the log only (never the on-screen error):
+/// `<script>`/`<style>` contents and all tags removed, common entities decoded,
+/// whitespace collapsed, capped at 400 chars. Lets a smart txt export show what
+/// Apple's page actually said (e.g. "500 Internal Server Error") without copying
+/// scripts or tokens into customer logs (Offline-DC/matrix-app#55).
+fn html_page_text(body: &str) -> String {
+    const MAX: usize = 400;
+    // ASCII lower-casing keeps byte offsets identical to `body`.
+    let lower = body.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < body.len() {
+        let rest = &lower[i..];
+        if rest.starts_with("<script") || rest.starts_with("<style") {
+            let close = if rest.starts_with("<script") { "</script" } else { "</style" };
+            match rest.find(close) {
+                Some(end) => {
+                    let after = i + end;
+                    i = match lower[after..].find('>') { Some(gt) => after + gt + 1, None => body.len() };
+                }
+                None => break, // unclosed: drop everything after it
+            }
+            out.push(' ');
+        } else if rest.starts_with('<') {
+            i = match rest.find('>') { Some(gt) => i + gt + 1, None => body.len() };
+            out.push(' ');
+        } else {
+            let next = rest.find('<').map(|n| i + n).unwrap_or(body.len());
+            out.push_str(&body[i..next]);
+            i = next;
+        }
+    }
+    let decoded = out
+        .replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    let one_line = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX {
+        one_line
+    } else {
+        let mut cut: String = one_line.chars().take(MAX - 1).collect();
+        cut.push('…');
+        cut
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +400,30 @@ mod gsa_body_tests {
     fn plist_without_response_is_an_error_not_a_panic() {
         let body = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Other</key><string>x</string></dict></plist>"#;
         assert!(matches!(parse_gsa_body(200, body), Err(crate::Error::Parse)));
+    }
+
+    #[test]
+    fn page_text_keeps_visible_words_and_drops_scripts_and_styles() {
+        let page = "<html><head><title>Oops</title><style>body{color:red}</style>\
+            <script>var token='abc123SECRET';</script></head>\
+            <body><h1>500 Internal Server Error</h1><p>Please try again &amp; later.</p></body></html>";
+        let text = super::html_page_text(page);
+        assert_eq!(text, "Oops 500 Internal Server Error Please try again & later.");
+        assert!(!text.contains("SECRET") && !text.contains("color:red"), "{text}");
+    }
+
+    #[test]
+    fn page_text_is_capped_for_the_log() {
+        let page = format!("<html><body>{}</body></html>", "word ".repeat(500));
+        let text = super::html_page_text(&page);
+        assert!(text.chars().count() <= 400, "{}", text.chars().count());
+        assert!(text.ends_with('…'), "{text}");
+    }
+
+    #[test]
+    fn page_text_of_an_unclosed_script_drops_the_rest() {
+        let text = super::html_page_text("<html><body>Hello<script>var t='SECRET'");
+        assert_eq!(text, "Hello");
     }
 
     #[test]
