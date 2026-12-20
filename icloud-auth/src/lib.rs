@@ -24,6 +24,10 @@ pub enum Error {
     ExtraStep(String),
     #[error("Failed to parse a plist {0}")]
     PlistError(#[from] plist::Error),
+    /// Apple's sign-in server (or the network in front of it) sent a web page, not a plist.
+    /// Keep "Failed to parse a plist" and "<html": matrix-app matches on them (matrix-app#55).
+    #[error("Failed to parse a plist: Apple's sign-in server answered HTTP {status} with a web page (<html> \"{page}\") instead of a plist")]
+    HtmlInsteadOfPlist { status: u16, page: String },
     #[error("Request failed {0}")]
     ReqwestError(#[from] reqwest::Error),
     #[error("Failed getting anisette data {0}")]

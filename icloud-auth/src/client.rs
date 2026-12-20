@@ -240,12 +240,122 @@ pub struct AuthenticationExtras {
 // }
 
 async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::Dictionary, crate::Error> {
-    let res = res?.text().await?;
-    let res: plist::Dictionary = plist::from_bytes(res.as_bytes())?;
-    let res: plist::Value = res.get("Response").unwrap().to_owned();
+    let res = res?;
+    let status = res.status().as_u16();
+    let body = res.text().await?;
+    parse_gsa_body(status, &body)
+}
+
+/// Parses a GrandSlam (`GsService2`) reply body into its `Response` dictionary.
+///
+/// Apple (or a network in front of it) sometimes answers sign-in with an HTML page
+/// instead of a plist. Before this check the serde error was all that reached the
+/// phone (`Failed to parse a plist Serde("invalid type: string \"<html>\" ...")`),
+/// so the logs could never say whether it was throttling or something else.
+/// We now name the HTTP status and the page title. The message keeps the
+/// "Failed to parse a plist" and "<html" wording the app matches on
+/// (Offline-DC/matrix-app#55).
+fn parse_gsa_body(status: u16, body: &str) -> Result<plist::Dictionary, crate::Error> {
+    if looks_like_html(body) {
+        let page = html_page_summary(body);
+        log::warn!("GSA returned HTTP {status} with an HTML page instead of a plist: {page}");
+        return Err(crate::Error::HtmlInsteadOfPlist { status, page });
+    }
+    let res: plist::Dictionary = plist::from_bytes(body.as_bytes())?;
+    // A plist without "Response" used to panic here; report it as a parse failure instead.
+    let res: plist::Value = res.get("Response").ok_or(crate::Error::Parse)?.to_owned();
     match res {
         plist::Value::Dictionary(dict) => Ok(dict),
         _ => Err(crate::Error::Parse),
+    }
+}
+
+fn looks_like_html(body: &str) -> bool {
+    let head: String = body.trim_start().chars().take(256).collect::<String>().to_ascii_lowercase();
+    if !head.starts_with('<') || head.starts_with("<plist") || head.contains("<!doctype plist") {
+        return false;
+    }
+    head.starts_with("<html") || head.starts_with("<!doctype html") || head.contains("<html")
+}
+
+/// The page's `<title>` (one line, quotes and control characters removed, at most 80 chars),
+/// or "(no title)". Never the raw body: a page without a title could carry scripts or tokens,
+/// and this text goes to the log and to the sign-in error on the phone.
+fn html_page_summary(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let title = match (lower.find("<title>"), lower.find("</title>")) {
+        (Some(a), Some(b)) if b > a + 7 => &body[a + 7..b],
+        _ => return "(no title)".to_string(),
+    };
+    let clean: String = title.chars().filter(|c| !c.is_control() && *c != '"').collect();
+    let one_line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() { return "(no title)".to_string(); }
+    one_line.chars().take(80).collect()
+}
+
+#[cfg(test)]
+mod gsa_body_tests {
+    use super::parse_gsa_body;
+
+    const OK_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>0</integer></dict></dict></dict></plist>"#;
+
+    const HTML_503: &str = "<html>\n<head><title>503 Service Temporarily Unavailable</title></head>\n<body><center><h1>503 Service Temporarily Unavailable</h1></center></body>\n</html>\n";
+
+    #[test]
+    fn plist_reply_still_parses() {
+        let dict = parse_gsa_body(200, OK_PLIST).expect("plist reply should parse");
+        assert!(dict.contains_key("Status"));
+    }
+
+    #[test]
+    fn html_reply_names_http_status_and_page_title() {
+        let err = parse_gsa_body(503, HTML_503).expect_err("an html page is not a plist");
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 503"), "status missing: {msg}");
+        assert!(msg.contains("503 Service Temporarily Unavailable"), "page title missing: {msg}");
+    }
+
+    #[test]
+    fn html_reply_message_still_matches_the_app_mapping() {
+        // matrix-app RustPushBridge.humanizeLoginError (matrix-app#55 / PR #56) maps a
+        // message containing both of these, lower-cased, to plain advice for the customer.
+        let msg = parse_gsa_body(429, "<!DOCTYPE html><html><body>Too many</body></html>")
+            .expect_err("html").to_string().to_lowercase();
+        assert!(msg.contains("failed to parse a plist"), "{msg}");
+        assert!(msg.contains("<html"), "{msg}");
+        assert!(msg.contains("http 429"), "{msg}");
+    }
+
+    #[test]
+    fn page_without_title_does_not_copy_the_body() {
+        let err = parse_gsa_body(403, "<html><head><script>var csrf='abc123SECRET'</script></head></html>")
+            .expect_err("html").to_string();
+        assert!(err.contains("(no title)"), "{err}");
+        assert!(!err.contains("SECRET") && !err.contains("<script"), "body leaked: {err}");
+    }
+
+    #[test]
+    fn multibyte_title_is_handled_and_status_fits_the_card() {
+        let err = parse_gsa_body(503, "<!DOCTYPE html><html><head><title>Ошибка \"日本\"</title></head></html>")
+            .expect_err("html").to_string();
+        assert!(err.contains("Ошибка 日本"), "{err}");
+        // The phone shows the first 120 chars of `login_email_pass: {e}`.
+        let card: String = format!("login_email_pass: {err}").chars().take(120).collect();
+        assert!(card.contains("HTTP 503") && card.to_lowercase().contains("<html"), "{card}");
+    }
+
+    #[test]
+    fn plist_without_response_is_an_error_not_a_panic() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Other</key><string>x</string></dict></plist>"#;
+        assert!(matches!(parse_gsa_body(200, body), Err(crate::Error::Parse)));
+    }
+
+    #[test]
+    fn non_html_garbage_is_still_a_plain_plist_error() {
+        let err = parse_gsa_body(200, "not a plist").expect_err("garbage");
+        assert!(matches!(err, crate::Error::PlistError(_)), "{err:?}");
     }
 }
 
