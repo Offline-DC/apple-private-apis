@@ -36,6 +36,10 @@ pub enum Error {
     FailedGetting2FAConfig,
     #[error("Serde Error")]
     SerdeError(#[from] serde_json::Error),
+    /// GSA answered the sign-in `init` step without usable SRP values (salt, B, i, c).
+    /// The detail names the missing fields and lists the reply's keys.
+    #[error("GSA init reply missing SRP fields ({0})")]
+    UnexpectedInitReply(String),
     #[error("Disable hardware authentication keys and try again!")]
     HardwareKeyError,
 }

@@ -343,6 +343,70 @@ fn html_page_text(body: &str) -> String {
     }
 }
 
+/// The SRP values in GrandSlam's reply to the sign-in `init` step.
+struct InitReply<'a> {
+    salt: &'a [u8],
+    b_pub: &'a [u8],
+    iters: i64,
+    c: &'a str,
+}
+
+/// Reads the SRP values out of GSA's `init` reply.
+///
+/// These were bare `unwrap()`s. A customer's phone (launcher v7.21.0) panicked on the
+/// first one, `res.get("s")`, because Apple answered `init` with `ec` 0 and no SRP salt.
+/// The panic surfaced on the phone as "Couldn't reach the activation server ... try
+/// again", which sent the customer round in circles and told us nothing. Now a missing
+/// or mistyped field is an error that names what Apple did send: the reply's keys and
+/// the Status `au` (the extra step Apple asks for), so the next export shows why.
+/// Only key names and `au`/`em` go into the message, never values such as the salt.
+/// Offline-DC/rustpush-internal, log-triage FIX#20261225-gsa-init-no-salt.
+fn parse_init_reply(res: &plist::Dictionary) -> Result<InitReply<'_>, crate::Error> {
+    // Empty `s`/`B` would panic later in `process_reply`, and an `i` outside a sane
+    // range turns into billions of PBKDF2 rounds (`as u32`), so treat both as missing.
+    let salt = res.get("s").and_then(|v| v.as_data()).filter(|d| !d.is_empty());
+    let b_pub = res.get("B").and_then(|v| v.as_data()).filter(|d| !d.is_empty());
+    let iters = res.get("i").and_then(|v| v.as_signed_integer()).filter(|i| (1..=10_000_000).contains(i));
+    let c = res.get("c").and_then(|v| v.as_string());
+    match (salt, b_pub, iters, c) {
+        (Some(salt), Some(b_pub), Some(iters), Some(c)) => Ok(InitReply { salt, b_pub, iters, c }),
+        _ => {
+            let status = match res.get("Status") {
+                Some(plist::Value::Dictionary(d)) => Some(d),
+                _ => None,
+            };
+            let text = |k: &str| {
+                status
+                    .and_then(|d| d.get(k))
+                    .and_then(|v| v.as_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" {k}={s}"))
+                    .unwrap_or_default()
+            };
+            let mut missing = Vec::new();
+            if salt.is_none() { missing.push("s"); }
+            if b_pub.is_none() { missing.push("B"); }
+            if iters.is_none() { missing.push("i"); }
+            if c.is_none() { missing.push("c"); }
+            // Key names come from Apple: keep only [A-Za-z0-9_] so nothing odd reaches the card.
+            let mut keys: Vec<String> = res
+                .keys()
+                .map(|k| k.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_').take(24).collect::<String>())
+                .filter(|k| !k.is_empty())
+                .collect();
+            keys.sort_unstable();
+            // The card shows only the first ~120 characters and the app picks its wording by
+            // matching words such as "locked" or "verification code" in this text, so the card
+            // gets only the missing field names and the reply's keys. Apple's free text (`au`,
+            // the extra step it asks for, and `em`) goes to the log only; smart txt exports
+            // include the log, so triage still sees it.
+            let detail = format!("missing={} keys=[{}]", missing.join(","), keys.join(","));
+            error!("GSA init reply has no usable SRP values: {detail}{}{}", text("au"), text("em"));
+            Err(crate::Error::UnexpectedInitReply(detail))
+        }
+    }
+}
+
 #[cfg(test)]
 mod gsa_body_tests {
     use super::parse_gsa_body;
@@ -424,6 +488,67 @@ mod gsa_body_tests {
     fn page_text_of_an_unclosed_script_drops_the_rest() {
         let text = super::html_page_text("<html><body>Hello<script>var t='SECRET'");
         assert_eq!(text, "Hello");
+    }
+
+    #[test]
+    fn init_reply_without_salt_is_an_error_not_a_panic() {
+        // A customer's phone (launcher v7.21.0) panicked at client.rs:920 on
+        // `res.get("s").unwrap()`: GSA answered `init` with ec=0 but no SRP salt.
+        // Offline-DC/rustpush-internal (log-triage, FIX#20261225-gsa-init-no-salt).
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>0</integer><key>em</key><string></string><key>au</key><string>someNewStep</string></dict><key>sp</key><string>s2k</string></dict></dict></plist>"#;
+        let dict = parse_gsa_body(200, body).expect("plist");
+        let res = std::panic::catch_unwind(|| super::parse_init_reply(&dict).err().map(|e| e.to_string()));
+        let msg = res.expect("must not panic").expect("missing salt must be an error");
+        assert!(msg.contains("missing=s,B,i,c"), "the missing fields should be named: {msg}");
+        assert!(msg.contains("keys=[Status,sp]"), "the keys Apple did send should be listed: {msg}");
+        assert!(!msg.contains("someNewStep"), "Apple's free text stays out of the card: {msg}");
+    }
+
+    #[test]
+    fn init_reply_with_empty_salt_or_bad_iterations_is_an_error() {
+        let empty_salt = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>0</integer></dict><key>s</key><data></data><key>B</key><data>AwQF</data><key>i</key><integer>20000</integer><key>c</key><string>d</string></dict></dict></plist>"#;
+        let zero_iters = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>0</integer></dict><key>s</key><data>AAEC</data><key>B</key><data>AwQF</data><key>i</key><integer>0</integer><key>c</key><string>d</string></dict></dict></plist>"#;
+        for body in [empty_salt, zero_iters] {
+            let dict = parse_gsa_body(200, body).expect("plist");
+            assert!(matches!(super::parse_init_reply(&dict), Err(crate::Error::UnexpectedInitReply(_))));
+        }
+    }
+
+    #[test]
+    fn init_reply_names_each_missing_or_bad_field() {
+        let reply = |inner: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>0</integer></dict>{inner}</dict></dict></plist>"#);
+        let s = "<key>s</key><data>AAEC</data>";
+        let b = "<key>B</key><data>AwQF</data>";
+        let i = "<key>i</key><integer>20000</integer>";
+        let c = "<key>c</key><string>d</string>";
+        let cases = [
+            (format!("{s}{i}{c}"), "missing=B "),
+            (format!("{s}{b}{i}"), "missing=c "),
+            (format!("{s}{b}<key>i</key><string>20000</string>{c}"), "missing=i "),
+            (format!("{s}{b}<key>i</key><integer>10000001</integer>{c}"), "missing=i "),
+        ];
+        for (inner, want) in cases {
+            let dict = parse_gsa_body(200, &reply(&inner)).expect("plist");
+            match super::parse_init_reply(&dict) {
+                Err(crate::Error::UnexpectedInitReply(d)) => assert!(d.starts_with(want), "{want:?} not in {d:?}"),
+                Err(e) => panic!("wrong error {e}"),
+                Ok(_) => panic!("{want} should be rejected"),
+            }
+        }
+        // The upper bound itself is still accepted.
+        let dict = parse_gsa_body(200, &reply(&format!("{s}{b}<key>i</key><integer>10000000</integer>{c}"))).expect("plist");
+        assert!(super::parse_init_reply(&dict).is_ok());
+    }
+
+    #[test]
+    fn init_reply_with_srp_fields_still_parses() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>0</integer></dict><key>s</key><data>AAEC</data><key>B</key><data>AwQF</data><key>i</key><integer>20000</integer><key>c</key><string>d-123</string><key>sp</key><string>s2k</string></dict></dict></plist>"#;
+        let dict = parse_gsa_body(200, body).expect("plist");
+        let r = super::parse_init_reply(&dict).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.salt, &[0u8, 1, 2][..]);
+        assert_eq!(r.b_pub, &[3u8, 4, 5][..]);
+        assert_eq!(r.iters, 20000);
+        assert_eq!(r.c, "d-123");
     }
 
     #[test]
@@ -917,10 +1042,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             return Err(err_check.err().unwrap());
         }
         // println!("{:?}", res);
-        let salt = res.get("s").unwrap().as_data().unwrap();
-        let b_pub = res.get("B").unwrap().as_data().unwrap(); // got this
-        let iters = res.get("i").unwrap().as_signed_integer().unwrap();
-        let c = res.get("c").unwrap().as_string().unwrap();
+        let InitReply { salt, b_pub, iters, c } = parse_init_reply(&res)?;
 
         self.hashed_password = Some(hashed_password.to_vec());
 
