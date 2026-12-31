@@ -410,7 +410,7 @@ impl AnisetteClient {
                         struct EndProvisioning<'t> {
                             ptm: &'t str,
                             tk: &'t str,
-                            rinfo: &'t str
+                            rinfo: &'t str,
                         }
                         let end_provisioning = EndProvisioning {
                             ptm: req_str(response, "ptm")?,
