@@ -357,9 +357,9 @@ struct InitReply<'a> {
 /// first one, `res.get("s")`, because Apple answered `init` with `ec` 0 and no SRP salt.
 /// The panic surfaced on the phone as "Couldn't reach the activation server ... try
 /// again", which sent the customer round in circles and told us nothing. Now a missing
-/// or mistyped field is an error that names what Apple did send: the reply's keys and
-/// the Status `au` (the extra step Apple asks for), so the next export shows why.
-/// Only key names and `au`/`em` go into the message, never values such as the salt.
+/// or mistyped field is an error that names the missing fields. The reply's keys and the
+/// Status `au`/`em` text (the extra step Apple asks for) are logged, so the next export
+/// shows why; the error message itself carries only the missing field names, never values.
 /// Offline-DC/rustpush-internal, log-triage FIX#20261225-gsa-init-no-salt.
 fn parse_init_reply(res: &plist::Dictionary) -> Result<InitReply<'_>, crate::Error> {
     // Empty `s`/`B` would panic later in `process_reply`, and an `i` outside a sane
@@ -396,12 +396,18 @@ fn parse_init_reply(res: &plist::Dictionary) -> Result<InitReply<'_>, crate::Err
                 .collect();
             keys.sort_unstable();
             // The card shows only the first ~120 characters and the app picks its wording by
-            // matching words such as "locked" or "verification code" in this text, so the card
-            // gets only the missing field names and the reply's keys. Apple's free text (`au`,
-            // the extra step it asks for, and `em`) goes to the log only; smart txt exports
-            // include the log, so triage still sees it.
-            let detail = format!("missing={} keys=[{}]", missing.join(","), keys.join(","));
-            error!("GSA init reply has no usable SRP values: {detail}{}{}", text("au"), text("em"));
+            // matching words such as "locked" or "provision" in this text. Key names are
+            // Apple's choice (a future `AccountLocked` key would flip the card to the wrong
+            // copy), so the card gets only the missing field names. The reply's keys and
+            // Apple's free text (`au`, the extra step it asks for, and `em`) go to the log
+            // only; smart txt exports include the log, so triage still sees them.
+            let detail = format!("missing={}", missing.join(","));
+            error!(
+                "GSA init reply has no usable SRP values: {detail} keys=[{}]{}{}",
+                keys.join(","),
+                text("au"),
+                text("em")
+            );
             Err(crate::Error::UnexpectedInitReply(detail))
         }
     }
@@ -500,7 +506,7 @@ mod gsa_body_tests {
         let res = std::panic::catch_unwind(|| super::parse_init_reply(&dict).err().map(|e| e.to_string()));
         let msg = res.expect("must not panic").expect("missing salt must be an error");
         assert!(msg.contains("missing=s,B,i,c"), "the missing fields should be named: {msg}");
-        assert!(msg.contains("keys=[Status,sp]"), "the keys Apple did send should be listed: {msg}");
+        assert!(!msg.contains("keys="), "Apple's key names stay out of the card (they could trip the app's wording): {msg}");
         assert!(!msg.contains("someNewStep"), "Apple's free text stays out of the card: {msg}");
     }
 
@@ -522,15 +528,15 @@ mod gsa_body_tests {
         let i = "<key>i</key><integer>20000</integer>";
         let c = "<key>c</key><string>d</string>";
         let cases = [
-            (format!("{s}{i}{c}"), "missing=B "),
-            (format!("{s}{b}{i}"), "missing=c "),
-            (format!("{s}{b}<key>i</key><string>20000</string>{c}"), "missing=i "),
-            (format!("{s}{b}<key>i</key><integer>10000001</integer>{c}"), "missing=i "),
+            (format!("{s}{i}{c}"), "missing=B"),
+            (format!("{s}{b}{i}"), "missing=c"),
+            (format!("{s}{b}<key>i</key><string>20000</string>{c}"), "missing=i"),
+            (format!("{s}{b}<key>i</key><integer>10000001</integer>{c}"), "missing=i"),
         ];
         for (inner, want) in cases {
             let dict = parse_gsa_body(200, &reply(&inner)).expect("plist");
             match super::parse_init_reply(&dict) {
-                Err(crate::Error::UnexpectedInitReply(d)) => assert!(d.starts_with(want), "{want:?} not in {d:?}"),
+                Err(crate::Error::UnexpectedInitReply(d)) => assert_eq!(d, want, "exactly the bad field is named"),
                 Err(e) => panic!("wrong error {e}"),
                 Ok(_) => panic!("{want} should be rejected"),
             }
